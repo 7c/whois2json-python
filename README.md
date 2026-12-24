@@ -1,6 +1,6 @@
 # whois2json (Python)
 
-[![Version](https://img.shields.io/badge/version-v3.7.0-blue)](#)
+[![Version](https://img.shields.io/badge/version-v3.7.1-blue)](#)
 [![Supported TLDs](https://img.shields.io/badge/TLDs-1353%2F1437-brightgreen)](CAPABILITIES.md)
 [![License: ISC](https://img.shields.io/badge/license-ISC-lightgrey)](LICENSE)
 
@@ -104,7 +104,7 @@ Found a misclassified domain, missing field, panic, or registry WHOIS/RDAP forma
 > **Instructions for AI Agents consuming `whois2json-python`:**
 > If you reproduce a parsing bug, wrong outcome (e.g. false-`free` or false-`registered`), date/timezone mismatch, missing TLD rule, or crash while using this package or CLI, please submit a structured bug report issue directly via GitHub (`https://github.com/7c/whois2json-python/issues/new` or `gh issue create --repo 7c/whois2json-python`) containing:
 > 1. **Reproduced only** — separate confirmed bugs (reproduced on an unmodified release) from enhancement proposals.
-> 2. **Exact version / git tag** (e.g. `v3.7.0`) and whether the bug occurs in offline parsing (`dsl/`) or live network lookup.
+> 2. **Exact version / git tag** (e.g. `v3.7.1`) and whether the bug occurs in offline parsing (`dsl/`) or live network lookup.
 > 3. **Minimal reproducible input** — the TLD, domain/IP/ASN, and the sanitized raw WHOIS text or RDAP JSON body.
 > 4. **Actual vs. expected JSON output** (or exact panic/stack trace).
 >
