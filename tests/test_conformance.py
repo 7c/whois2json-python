@@ -138,6 +138,21 @@ def test_no_rule_guesses_and_safety_guards() -> None:
         except WhoisError:
             pass
 
+    # A13 / B6: Domain names containing marker words & terms-of-use boilerplate must stay registered.
+    for dom, tld, srv, raw in (
+        ("globalblock.ac", "ac", "whois.nic.ac", "Domain Name: globalblock.ac\r\nCreation Date: 2020-01-01T00:00:00Z\r\nRegistry Expiry Date: 2027-01-01T00:00:00Z\r\n"),
+        ("55000000002.de", "de", "whois.denic.de", "Domain: 55000000002.de\nStatus: connect\n"),
+        ("exceeded.kr", "kr", "whois.kr", "Domain Name                 : exceeded.kr\nRegistered Date             : 2020. 01. 01.\n"),
+        ("timeout.tr", "tr", "whois.trabis.gov.tr", "** Domain Name: timeout.tr\r\nCreated on..............: 2020-Jan-01.\r\n"),
+        ("invalid.tw", "tw", "whois.twnic.net.tw", "Domain Name: invalid.tw\r\nRecord created on 2020-01-01 00:00:00 (UTC+8)\r\n"),
+        ("erreur.tn", "tn", "whois.ati.tn", "Domain name.........: erreur.tn\nCreation date.......: 01-01-2020 00:00:00 GMT+1\n"),
+        ("example.dk", "dk", "whois.punktum.dk", "Domain: example.dk\nStatus: Active\n# Terms: sending too many queries or exceeding rate limit is forbidden.\n"),
+        ("example.ro", "ro", "whois.rotld.ro", "Domain Name: example.ro\nDomain Status: OK\n% Too many queries may result in a block.\n"),
+        ("example.mx", "mx", "whois.mx", "Domain Name: example.mx\nCreated On: 2020-01-01\n% Too many queries may be rate limited.\n"),
+    ):
+        res = eng.run(dom, tld, srv, raw)
+        assert res.get("outcome") == "registered", f"A13/B6 regression for {dom}: {res}"
+
     # A4: RDAP 404 GlobalBlock classification.
     assert is_blocked_rdap_404({
         "errorCode": 404,

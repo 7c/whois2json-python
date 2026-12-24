@@ -7,7 +7,7 @@
 ```bash
 pip install git+https://github.com/7c/whois2json-python
 # or pin a release tag:
-pip install git+https://github.com/7c/whois2json-python@v3.7.1
+pip install git+https://github.com/7c/whois2json-python@v3.7.2
 # or with uv:
 uv add git+https://github.com/7c/whois2json-python
 ```
