@@ -1,6 +1,6 @@
 # whois2json (Python)
 
-[![Version](https://img.shields.io/badge/version-v3.5.1-blue)](#)
+[![Version](https://img.shields.io/badge/version-v3.5.2-blue)](#)
 [![Supported TLDs](https://img.shields.io/badge/TLDs-1353%2F1437-brightgreen)](CAPABILITIES.md)
 [![License: ISC](https://img.shields.io/badge/license-ISC-lightgrey)](LICENSE)
 
