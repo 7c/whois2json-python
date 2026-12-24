@@ -398,7 +398,7 @@ def _parse_date(v: str, fmt: str) -> str:
                 tzinfo=timezone.utc,
             )
             return _fmt_iso(dt)
-        m2 = _re(r"^([0-9]{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+([0-9]{4})(?:\s+(?:at\s+)?([0-9]{2}):([0-9]{2}):([0-9]{2}))?").match(v)
+        m2 = _re(r"^(?:[A-Za-z]{3,9},?\s+)?([0-9]{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+([0-9]{4})(?:\s+(?:at\s+)?([0-9]{2}):([0-9]{2}):([0-9]{2}))?").match(v)
         if m2 and m2.group(2).lower() in _MONTH_MAP:
             dt = datetime(
                 int(m2.group(3)), _MONTH_MAP[m2.group(2).lower()], int(m2.group(1)),
@@ -534,6 +534,17 @@ class RuleEngine:
         self.status_codes: set[str] = set(st.get("codes", []))
         self.status_maps: dict[str, dict[str, str]] = st.get("maps", {})
         self.whois_rules: dict[str, dict[str, Any]] = compiled.get("whois", {})
+        self.overrides: dict[str, dict[str, Any]] = {
+            k.lower(): v for k, v in (compiled.get("overrides") or {}).items()
+        }
+
+    def find_override(self, domain: str) -> dict[str, Any] | None:
+        labels = domain.strip().rstrip(".").lower().split(".")
+        for i in range(1, len(labels)):
+            suffix = ".".join(labels[i:])
+            if suffix in self.overrides:
+                return self.overrides[suffix]
+        return None
 
     @classmethod
     def from_file(cls, path: str | Path) -> RuleEngine:

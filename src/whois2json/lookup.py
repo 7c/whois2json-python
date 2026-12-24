@@ -103,6 +103,9 @@ def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any
                         time.sleep(1.0)
                     continue
                 if code == 404:
+                    trimmed = body.lstrip().lower()
+                    if trimmed.startswith(("<!doctype", "<html", "<head")):
+                        raise RuntimeError(f"rdap {url}: HTML 404 (server misconfigured)")
                     try:
                         doc = json.loads(body)
                         return (doc if isinstance(doc, dict) else None), 404
@@ -124,6 +127,9 @@ def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any
                 code = resp.status
                 body = resp.read().decode("utf-8", errors="replace")
                 if code == 404:
+                    trimmed = body.lstrip().lower()
+                    if trimmed.startswith(("<!doctype", "<html", "<head")):
+                        raise RuntimeError(f"rdap {url}: HTML 404 (server misconfigured)")
                     try:
                         doc = json.loads(body)
                         return (doc if isinstance(doc, dict) else None), 404
@@ -147,8 +153,11 @@ def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any
                     time.sleep(1.0)
                 continue
             if e.code == 404:
+                raw_body = e.read().decode("utf-8", errors="replace")
+                trimmed = raw_body.lstrip().lower()
+                if trimmed.startswith(("<!doctype", "<html", "<head")):
+                    raise RuntimeError(f"rdap {url}: HTML 404 (server misconfigured)")
                 try:
-                    raw_body = e.read().decode("utf-8", errors="replace")
                     doc = json.loads(raw_body)
                     return (doc if isinstance(doc, dict) else None), 404
                 except Exception:
@@ -291,6 +300,17 @@ class LookupContext:
             return {"query": query, "kind": "invalid", "host": host}
         dom, tld = parsed
         p: dict[str, Any] = {"query": query, "kind": "domain", "host": host, "domain": dom, "tld": tld}
+        ov = self.engine.find_override(dom)
+        if ov:
+            if ov.get("rdapServer"):
+                p["source"] = "rdap"
+                p["server"] = ov["rdapServer"]
+                return p
+            rk = ov.get("rule") or tld
+            if ov.get("whoisServer") and self.engine.has_rule(rk):
+                p["source"] = "whois"
+                p["server"] = ov["whoisServer"]
+                return p
         td = self.tlds.get(tld) or {}
         rdap_srvs = td.get("rdapServers") or []
         whois_srvs = td.get("whoisServer") or []
@@ -321,6 +341,38 @@ class LookupContext:
         td = self.tlds.get(tld)
         if td is None:
             raise RuntimeError(f"unknown tld: {tld}")
+
+        ov = self.engine.find_override(domain)
+        if ov:
+            ov_rate_limited_base: str | None = None
+            if ov.get("rdapServer"):
+                base = ov["rdapServer"]
+                try:
+                    obj, code = _rdap_get(f"{base.rstrip('/')}/domain/{domain}", self.proxy)
+                    if code == 200 and obj is not None:
+                        r = map_domain(domain, tld, base, obj, self.engine.status_codes)
+                        r["raw"] = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+                        return _annotate(r, domain, tld, base, "rdap")
+                    if code == 404:
+                        return _annotate(_not_found_result(obj), domain, tld, base, "rdap")
+                    if code == 429:
+                        ov_rate_limited_base = base
+                except Exception:
+                    pass
+            rk = ov.get("rule") or tld
+            if ov.get("whoisServer") and self.engine.has_rule(rk):
+                ws = ov["whoisServer"]
+                try:
+                    raw = _whois_lookup(domain, ws, self.proxy)
+                    r = self.engine.run(domain, rk, ws, raw)
+                    r["raw"] = raw
+                    return _annotate(r, domain, tld, ws, "whois")
+                except Exception:
+                    if ov_rate_limited_base:
+                        return _annotate(_rate_limited_result(), domain, tld, ov_rate_limited_base, "rdap")
+                    raise
+            if ov_rate_limited_base:
+                return _annotate(_rate_limited_result(), domain, tld, ov_rate_limited_base, "rdap")
 
         rdap_rate_limited_base: str | None = None
         rdap_srvs = td.get("rdapServers") or []

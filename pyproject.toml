@@ -1,6 +1,6 @@
 [project]
 name = "whois2json"
-version = "3.8.0"
+version = "3.9.0"
 description = "RDAP-first domain, IP, and ASN registration lookup to structured JSON (Python client)"
 license = "ISC"
 requires-python = ">=3.11"
