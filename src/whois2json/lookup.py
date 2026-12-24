@@ -92,7 +92,12 @@ def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any
         if effective_proxy is not None:
             try:
                 code, body = proxied_http_get(url, effective_proxy, _NETWORK_TIMEOUT)
-                if code == 429 or code >= 500:
+                if code == 429:
+                    if attempt == 0:
+                        time.sleep(1.0)
+                        continue
+                    return None, 429
+                if code >= 500:
                     last_err = RuntimeError(f"rdap {url}: HTTP {code}")
                     if attempt == 0:
                         time.sleep(1.0)
@@ -131,7 +136,12 @@ def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any
                     raise ValueError("rdap response is not an object")
                 return obj, 200
         except urllib.error.HTTPError as e:
-            if e.code == 429 or e.code >= 500:
+            if e.code == 429:
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                return None, 429
+            if e.code >= 500:
                 last_err = RuntimeError(f"rdap {url}: HTTP {e.code}")
                 if attempt == 0:
                     time.sleep(1.0)
@@ -177,6 +187,15 @@ def _annotate(r: dict[str, Any], domain: str, tld: str, server: str, source: str
     r["whoisServer"] = server
     r["source"] = source
     return r
+
+
+def _rate_limited_result() -> dict[str, Any]:
+    return {
+        "outcome": "error",
+        "error": "rate limited (HTTP 429)",
+        "errorKind": "caller",
+        "raw": '{"status":429}',
+    }
 
 
 def _free_result() -> dict[str, Any]:
@@ -303,6 +322,7 @@ class LookupContext:
         if td is None:
             raise RuntimeError(f"unknown tld: {tld}")
 
+        rdap_rate_limited_base: str | None = None
         rdap_srvs = td.get("rdapServers") or []
         if rdap_srvs:
             base = rdap_srvs[0]
@@ -314,16 +334,25 @@ class LookupContext:
                     return _annotate(r, domain, tld, base, "rdap")
                 if code == 404:
                     return _annotate(_not_found_result(obj), domain, tld, base, "rdap")
+                if code == 429:
+                    rdap_rate_limited_base = base
             except Exception:
                 pass  # transient → fall through to WHOIS
 
         whois_srvs = td.get("whoisServer") or []
         if whois_srvs and self.engine.has_rule(tld):
             ws = whois_srvs[0]
-            raw = _whois_lookup(domain, ws, self.proxy)
-            r = self.engine.run(domain, tld, ws, raw)
-            r["raw"] = raw
-            return _annotate(r, domain, tld, ws, "whois")
+            try:
+                raw = _whois_lookup(domain, ws, self.proxy)
+                r = self.engine.run(domain, tld, ws, raw)
+                r["raw"] = raw
+                return _annotate(r, domain, tld, ws, "whois")
+            except Exception:
+                if rdap_rate_limited_base:
+                    return _annotate(_rate_limited_result(), domain, tld, rdap_rate_limited_base, "rdap")
+                raise
+        if rdap_rate_limited_base:
+            return _annotate(_rate_limited_result(), domain, tld, rdap_rate_limited_base, "rdap")
         raise RuntimeError(f"no RDAP/WHOIS support for: {domain}")
 
     def perform_server(self, domain: str, server: str) -> dict[str, Any]:
@@ -332,6 +361,8 @@ class LookupContext:
             obj, code = _rdap_get(f"{server.rstrip('/')}/domain/{domain}", self.proxy)
             if code == 404:
                 return _annotate(_not_found_result(obj), domain, tld, server, "rdap")
+            if code == 429:
+                return _annotate(_rate_limited_result(), domain, tld, server, "rdap")
             if code != 200 or obj is None:
                 raise RuntimeError(f"rdap lookup failed ({code}) for {domain}")
             r = map_domain(domain, tld, server, obj, self.engine.status_codes)
