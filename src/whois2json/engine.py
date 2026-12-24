@@ -471,6 +471,31 @@ def _field_dnssec(raw: str, spec: dict[str, Any] | None) -> bool | None:
     return None
 
 
+def _domain_value_matches(actual_raw: str, domain: str) -> bool:
+    parts = actual_raw.strip().split()
+    if not parts:
+        return False
+    a = parts[0].strip(".").lower()
+    d = domain.strip().rstrip(".").lower()
+    if not a or not d:
+        return False
+    if a == d:
+        return True
+    a_labels = a.split(".")
+    d_labels = d.split(".")
+    if len(a_labels) != len(d_labels) or len(a_labels) < 2:
+        return False
+    for al, dl in zip(a_labels, d_labels):
+        if al == dl:
+            continue
+        if not al.isascii() and dl.startswith("xn--"):
+            continue
+        if not dl.isascii() and al.startswith("xn--"):
+            continue
+        return False
+    return True
+
+
 def _eval_pred(p: dict[str, Any], raw: str, domain: str) -> bool:
     def sub(s: str) -> str:
         return s.replace("{domain}", domain)
@@ -484,6 +509,9 @@ def _eval_pred(p: dict[str, Any], raw: str, domain: str) -> bool:
         return bool(_re(str(p["matches"]), re.IGNORECASE | re.MULTILINE).search(raw))
     if "keyExists" in p:
         return _kv(raw, str(p["keyExists"])) is not None
+    if "keyMatchesDomain" in p:
+        actual = _kv(raw, str(p["keyMatchesDomain"]))
+        return actual is not None and _domain_value_matches(actual, domain)
     if "keyEquals" in p:
         ke = p["keyEquals"]
         actual = _kv(raw, str(ke["key"]))

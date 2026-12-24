@@ -153,6 +153,24 @@ def test_no_rule_guesses_and_safety_guards() -> None:
         res = eng.run(dom, tld, srv, raw)
         assert res.get("outcome") == "registered", f"A13/B6 regression for {dom}: {res}"
 
+    # A3: WHOIS answer for a different domain must never be classified as registered.
+    for dom, tld, srv, raw in (
+        ("a.ac", "ac", "whois.nic.ac", "Domain Name: b.ac\r\nCreation Date: 2020-01-01T00:00:00Z\r\nRegistry Expiry Date: 2027-01-01T00:00:00Z\r\n"),
+        ("a.de", "de", "whois.denic.de", "Domain: b.de\nStatus: connect\n"),
+        ("a.tr", "tr", "whois.trabis.gov.tr", "** Domain Name: b.tr\r\nCreated on..............: 2020-Jan-01.\r\n"),
+        ("a.jp", "jp", "whois.jprs.jp", "[Domain Name]                   B.JP\n"),
+        ("a.cl", "cl", "whois.nic.cl", "Domain name: b.cl\nCreation date: 2020-01-01 00:00:00 CLST\n"),
+        ("a.gg", "gg", "whois.gg", "Domain:\n     b.gg\n\nDomain Status:\n     Active\n"),
+        ("a.kg", "kg", "whois.kg", "Domain B.KG (ACTIVE)\n"),
+        ("other.xn--90a3ac", "xn--90a3ac", "whois.rnids.rs", "Domain name: 656.срб\n"),
+    ):
+        try:
+            res = eng.run(dom, tld, srv, raw)
+            assert res.get("outcome") != "registered", f"A3 regression for {dom}: {res}"
+        except WhoisError:
+            pass
+    assert eng.run("656.xn--90a3ac", "xn--90a3ac", "whois.rnids.rs", "Domain name: 656.срб\n").get("outcome") == "registered"
+
     # A4: RDAP 404 GlobalBlock classification.
     assert is_blocked_rdap_404({
         "errorCode": 404,

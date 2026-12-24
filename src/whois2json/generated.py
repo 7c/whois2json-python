@@ -26,6 +26,7 @@ class Domain(TypedDict, total=False):
     domain: str
     source: str
     error: str
+    errorKind: str
     handle: str | None
     dnssec: bool | None
     redacted: bool | None
