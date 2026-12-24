@@ -1,0 +1,282 @@
+"""Network lookup, eTLD+1/IDN reduction, --dry planning, RDAP-first + port-43 WHOIS fallback."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import socket
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+from .dataset import load_rules_data, load_tlds_data
+from .engine import RuleEngine
+from .rdap import map_asn, map_domain, map_ip
+
+_RE_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def host_from_query(q: str) -> str:
+    s = q.strip()
+    if "://" in s:
+        try:
+            u = urllib.parse.urlsplit(s)
+            if u.hostname:
+                return u.hostname
+        except ValueError:
+            pass
+    for sep in ("/", "?", "#"):
+        idx = s.find(sep)
+        if idx >= 0:
+            s = s[:idx]
+    if ":" in s and "::" not in s and s.count(":") == 1:
+        s = s[: s.rfind(":")]
+    return s
+
+
+def query_type(q: str) -> str:
+    try:
+        ipaddress.ip_address(q)
+        return "ip"
+    except ValueError:
+        pass
+    s = q.strip().upper()
+    if s.startswith("AS") and s[2:].isdigit():
+        return "asn"
+    if s.isdigit():
+        return "asn"
+    return "domain"
+
+
+def _valid_hostname(s: str) -> bool:
+    if not s or len(s) > 253 or s.endswith("."):
+        return False
+    labels = s.split(".")
+    if len(labels) < 2:
+        return False
+    return all(bool(_RE_LABEL.match(l)) for l in labels)
+
+
+def _extract_tld(domain: str) -> str:
+    return domain.rstrip(".").lower().rsplit(".", 1)[-1]
+
+
+_NETWORK_TIMEOUT = 15.0
+
+
+def set_timeout_ms(ms: int) -> None:
+    """Configure per-query network timeout for RDAP HTTP and WHOIS TCP lookups."""
+    global _NETWORK_TIMEOUT
+    if ms > 0:
+        _NETWORK_TIMEOUT = ms / 1000.0
+
+
+def _rdap_get(url: str) -> tuple[dict[str, Any] | None, int]:
+    last_err: Exception | None = None
+    for attempt in range(2):
+        req = urllib.request.Request(url, headers={"Accept": "application/rdap+json", "User-Agent": "whois2json/3"})
+        try:
+            with urllib.request.urlopen(req, timeout=_NETWORK_TIMEOUT) as resp:
+                code = resp.status
+                body = resp.read().decode("utf-8", errors="replace")
+                if code != 200:
+                    return None, code
+                obj = json.loads(body)
+                if not isinstance(obj, dict):
+                    raise ValueError("rdap response is not an object")
+                return obj, 200
+        except urllib.error.HTTPError as e:
+            if e.code == 429 or e.code >= 500:
+                last_err = RuntimeError(f"rdap {url}: HTTP {e.code}")
+                if attempt == 0:
+                    time.sleep(1.0)
+                continue
+            return None, e.code
+        except Exception as e:
+            last_err = e
+            continue
+    raise last_err or RuntimeError(f"rdap request failed for {url}")
+
+
+def _whois_lookup(domain: str, server: str) -> str:
+    dial_timeout = min(_NETWORK_TIMEOUT, 10.0)
+    with socket.create_connection((server, 43), timeout=dial_timeout) as sock:
+        sock.settimeout(_NETWORK_TIMEOUT)
+        sock.sendall((domain + "\r\n").encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _annotate(r: dict[str, Any], domain: str, tld: str, server: str, source: str) -> dict[str, Any]:
+    r["domain"] = domain
+    r["tld"] = tld
+    r["whoisServer"] = server
+    r["source"] = source
+    return r
+
+
+def _free_result() -> dict[str, Any]:
+    return {"outcome": "free", "raw": '{"notFound":true}'}
+
+
+def perform_ip(ip: str) -> dict[str, Any]:
+    obj, code = _rdap_get(f"https://rdap.org/ip/{ip}")
+    if code != 200 or obj is None:
+        raise RuntimeError(f"rdap ip lookup failed ({code}) for {ip}")
+    r = map_ip(ip, obj)
+    r["raw"] = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return r
+
+
+def perform_asn(asn: str) -> dict[str, Any]:
+    num = asn.strip().upper().removeprefix("AS")
+    obj, code = _rdap_get(f"https://rdap.org/autnum/{num}")
+    if code != 200 or obj is None:
+        raise RuntimeError(f"rdap asn lookup failed ({code}) for {asn}")
+    r = map_asn(asn, obj)
+    r["raw"] = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return r
+
+
+class LookupContext:
+    """Holds compiled WHOIS rules and slim TLD server/suffix dataset."""
+
+    def __init__(self, data_dir: str | None = None) -> None:
+        self.engine = RuleEngine(load_rules_data(data_dir))
+        tlds_ds = load_tlds_data()
+        self.tlds: dict[str, dict[str, Any]] = tlds_ds.get("tlds", {})
+        self._suffixes: dict[str, set[str]] = {
+            tld: set(rec["suffixes"])
+            for tld, rec in self.tlds.items()
+            if isinstance(rec.get("suffixes"), list)
+        }
+
+    def registrable_domain(self, host: str) -> tuple[str, str] | None:
+        trimmed = host.strip()
+        parts = trimmed.split(".")
+        if len(parts) < 2:
+            return None
+        last1 = parts[-1].lower()
+        sufs = self._suffixes.get(last1)
+        if sufs is None:
+            return None
+        last2 = f"{parts[-2]}.{last1}".lower()
+
+        if len(parts) > 3:
+            last3 = f"{parts[-3]}.{last2}".lower()
+            if last3 in sufs:
+                cand = f"{parts[-4]}.{parts[-3]}.{last2}"
+            elif last2 in sufs:
+                cand = f"{parts[-3]}.{last2}"
+            else:
+                cand = last2
+        elif len(parts) > 2 and last2 in sufs:
+            cand = f"{parts[-3]}.{last2}"
+        elif last2 in sufs:
+            return None
+        else:
+            cand = last2
+
+        try:
+            ascii_dom = cand.lower() if cand.isascii() else cand.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return None
+
+        if not _valid_hostname(ascii_dom):
+            return None
+        if ascii_dom.startswith("xn--"):
+            try:
+                ascii_dom.encode("ascii").decode("idna")
+            except UnicodeError:
+                return None
+        return ascii_dom, last1
+
+    def plan(self, query: str) -> dict[str, Any]:
+        host = host_from_query(query)
+        qt = query_type(host)
+        if qt in ("ip", "asn"):
+            return {"query": query, "kind": qt, "host": host, "source": "rdap"}
+        parsed = self.registrable_domain(host)
+        if parsed is None:
+            return {"query": query, "kind": "invalid", "host": host}
+        dom, tld = parsed
+        p: dict[str, Any] = {"query": query, "kind": "domain", "host": host, "domain": dom, "tld": tld}
+        td = self.tlds.get(tld) or {}
+        rdap_srvs = td.get("rdapServers") or []
+        whois_srvs = td.get("whoisServer") or []
+        if rdap_srvs:
+            p["source"] = "rdap"
+            p["server"] = rdap_srvs[0]
+        elif whois_srvs and self.engine.has_rule(tld):
+            p["source"] = "whois"
+            p["server"] = whois_srvs[0]
+        else:
+            p["source"] = "none"
+        return p
+
+    def tld_record(self, tld: str) -> dict[str, Any] | None:
+        td = self.tlds.get(tld)
+        if td is None:
+            return None
+        return {
+            "tld": tld,
+            "whoisServer": td.get("whoisServer", []),
+            "rdapServers": td.get("rdapServers", []),
+            "type": td.get("type", ""),
+            "isIDN": bool(td.get("isIDN", False)),
+        }
+
+    def perform(self, domain: str) -> dict[str, Any]:
+        tld = _extract_tld(domain)
+        td = self.tlds.get(tld)
+        if td is None:
+            raise RuntimeError(f"unknown tld: {tld}")
+
+        rdap_srvs = td.get("rdapServers") or []
+        if rdap_srvs:
+            base = rdap_srvs[0]
+            try:
+                obj, code = _rdap_get(f"{base.rstrip('/')}/domain/{domain}")
+                if code == 200 and obj is not None:
+                    r = map_domain(domain, tld, base, obj, self.engine.status_codes)
+                    r["raw"] = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+                    return _annotate(r, domain, tld, base, "rdap")
+                if code == 404:
+                    return _annotate(_free_result(), domain, tld, base, "rdap")
+            except Exception:
+                pass  # transient → fall through to WHOIS
+
+        whois_srvs = td.get("whoisServer") or []
+        if whois_srvs and self.engine.has_rule(tld):
+            ws = whois_srvs[0]
+            raw = _whois_lookup(domain, ws)
+            r = self.engine.run(domain, tld, ws, raw)
+            r["raw"] = raw
+            return _annotate(r, domain, tld, ws, "whois")
+        raise RuntimeError(f"no RDAP/WHOIS support for: {domain}")
+
+    def perform_server(self, domain: str, server: str) -> dict[str, Any]:
+        tld = _extract_tld(domain)
+        if server.startswith(("http://", "https://")):
+            obj, code = _rdap_get(f"{server.rstrip('/')}/domain/{domain}")
+            if code == 404:
+                return _annotate(_free_result(), domain, tld, server, "rdap")
+            if code != 200 or obj is None:
+                raise RuntimeError(f"rdap lookup failed ({code}) for {domain}")
+            r = map_domain(domain, tld, server, obj, self.engine.status_codes)
+            r["raw"] = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+            return _annotate(r, domain, tld, server, "rdap")
+        if not self.engine.has_rule(tld):
+            raise RuntimeError(f"no WHOIS rule for .{tld} (cannot parse {domain})")
+        raw = _whois_lookup(domain, server)
+        r = self.engine.run(domain, tld, server, raw)
+        r["raw"] = raw
+        return _annotate(r, domain, tld, server, "whois")
