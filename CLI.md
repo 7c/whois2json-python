@@ -9,7 +9,7 @@
 uv tool install git+https://github.com/7c/whois2json-python
 
 # Or run ephemeral without installing:
-uvx --from git+https://github.com/7c/whois2json-python@v3.5.2 whois2json nic.de
+uvx --from git+https://github.com/7c/whois2json-python@v3.6.0 whois2json nic.de
 
 # Or install with pipx:
 pipx install git+https://github.com/7c/whois2json-python
@@ -58,6 +58,7 @@ OPTIONS
   --timeout <ms>  per-query network timeout in ms (default: 15000, range 500..120000)
   --cache <dir>   on-disk shared JSON cache dir (reusable across TS/Go/Rust/Python CLIs)
   --cache-ttl <sec> cache TTL in seconds (default: 3600)
+  --proxy <url>   route RDAP & WHOIS via socks4/socks4a/socks5/socks5h/http/https proxy
   --stats         print a 1-line colored batch summary to stderr
   --json          output JSON, pretty-printed (default)
   --compact|-c    output JSON, single line (minified)
@@ -121,6 +122,7 @@ EXAMPLES
 | `--timeout <ms>` | `15000` | Per-query RDAP HTTP + WHOIS TCP timeout (`500..120000` ms) |
 | `--cache <dir>` | off | Cross-language on-disk SHA-256 JSON cache directory (errors are never cached) |
 | `--cache-ttl <sec>` | `3600` | Cache entry TTL in seconds |
+| `--proxy <url>` | direct | Route both RDAP & WHOIS via `socks4://`, `socks4a://`, `socks5://`, `socks5h://`, `http://`, or `https://` proxy (optional `user:pass@`) |
 | `--data <dir>` | embedded | Override embedded `rules.generated.json` with a custom rules directory on disk |
 
 ## Practical Examples
@@ -215,6 +217,27 @@ whois2json --timeout 10000 --cache /tmp/w2j-cache --cache-ttl 3600 --stats nic.d
 
 # Second call (from any whois2json client) hits cache in 0ms:
 whois2json --cache /tmp/w2j-cache --stats nic.de
+```
+
+### 8. Native Proxy Support (`socks4`, `socks4a`, `socks5`, `socks5h`, `http`, `https`)
+
+Route **both** RDAP (HTTP/HTTPS) and classic port-43 WHOIS (TCP) lookups natively through any proxy protocol — with optional `user:pass@` authentication:
+
+```bash
+# SOCKS5 / SOCKS5h (remote DNS resolution, with optional RFC 1929 auth):
+whois2json --proxy socks5://127.0.0.1:1080 nic.de example.com
+whois2json --proxy socks5h://alice:secret@proxy.example:1080 8.8.8.8 AS15169
+
+# SOCKS4 / SOCKS4a:
+whois2json --proxy socks4://127.0.0.1:1080 nic.de
+whois2json --proxy socks4a://user@127.0.0.1:1080 example.com
+
+# HTTP / HTTPS CONNECT proxy (with optional Basic auth):
+whois2json --proxy http://127.0.0.1:8080 example.com nic.de
+whois2json --proxy https://user:pass@proxy.example:8443 AS15169
+
+# Verify redacted proxy routing in --dry mode (credentials are never printed):
+whois2json --dry --proxy socks5://alice:secret@127.0.0.1:1080 nic.de
 ```
 
 ## Exit Codes

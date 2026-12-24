@@ -9,7 +9,7 @@ from pathlib import Path
 
 from whois2json.engine import RuleEngine, WhoisError
 from whois2json.format import format_output
-from whois2json.rdap import map_asn, map_domain, map_ip
+from whois2json.rdap import is_blocked_rdap_404, map_asn, map_domain, map_ip
 from whois2json.verify import (
     NOTE_CONFIRMED,
     NOTE_FREE_CONFLICT,
@@ -106,3 +106,41 @@ def test_verify_verdict_matrix() -> None:
     assert verdict("registered", ["ns1.example.com"])["note"] == NOTE_CONFIRMED
     assert verdict("registered", [])["note"] == NOTE_NO_NS
     assert verdict("free", [], True, "timeout")["note"] == "dns lookup inconclusive: timeout"
+
+
+def test_no_rule_guesses_and_safety_guards() -> None:
+    bundle = json.loads((REPO / "dsl" / "rules.generated.json").read_text(encoding="utf-8"))
+    eng = RuleEngine(bundle)
+    garbage = [
+        "Too many requests, please try again later.\n",
+        "502 Bad Gateway\n",
+        "Too busy server\n",
+        "-\n",
+        "",
+    ]
+    for tld, rule in bundle["whois"].items():
+        srv = rule.get("expectWhoisServer") or f"whois.nic.{tld}"
+        for raw in garbage:
+            try:
+                res = eng.run(f"example.{tld}", tld, srv, raw)
+                assert res.get("outcome") not in ("free", "registered"), f".{tld} guessed {res} on {raw!r}"
+            except WhoisError:
+                pass
+
+    # A6/A7: Arabic-Indic digits & non-ASCII date bytes reject cleanly.
+    for tld, srv, raw in (
+        ("kr", "whois.kr", "Domain Name : a.kr\nRegistered Date : ٢٠٠٦. ٠٤. ٠٣.\n"),
+        ("at", "whois.nic.at", "domain: a.at\nchanged: 2024111é 19:36:02\n"),
+    ):
+        try:
+            eng.run(f"a.{tld}", tld, srv, raw)
+            raise AssertionError(f"expected WhoisError for .{tld}")
+        except WhoisError:
+            pass
+
+    # A4: RDAP 404 GlobalBlock classification.
+    assert is_blocked_rdap_404({
+        "errorCode": 404,
+        "notices": [{"title": "Blocked Domain", "description": ["This name has been blocked by a GlobalBlock service."]}],
+    })
+    assert not is_blocked_rdap_404({"errorCode": 404, "title": "Not Found"})

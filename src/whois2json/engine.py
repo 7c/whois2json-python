@@ -254,11 +254,40 @@ def _section_lines(raw: str, sec: dict[str, Any]) -> list[str]:
     return out
 
 
+_MONTH_MAP = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3, "apr": 4, "april": 4,
+    "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7, "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_NAMED_TZ_MINS = {
+    "JST": 540, "KST": 540, "CLST": -180, "CLT": -240, "EEST": 180, "EET": 120,
+    "CEST": 120, "CET": 60, "BRT": -180, "MSK": 180, "IST": 330,
+}
+
+
+def _trailing_tz_minutes(tail: str) -> int:
+    if not tail:
+        return 0
+    m = _re(r"(?:GMT|UTC)\s*([+-])([0-9]{1,2})(?::([0-9]{2}))?", re.IGNORECASE).search(tail)
+    if m:
+        sign = -1 if m.group(1) == "-" else 1
+        return sign * (int(m.group(2)) * 60 + int(m.group(3) or 0))
+    m = _re(r"([+-])([0-9]{2}):?([0-9]{2})\b").search(tail)
+    if m:
+        sign = -1 if m.group(1) == "-" else 1
+        return sign * (int(m.group(2)) * 60 + int(m.group(3)))
+    m = _re(r"\b(JST|KST|CLST|CLT|EEST|EET|CEST|CET|BRT|MSK|IST)\b", re.IGNORECASE).search(tail)
+    if m:
+        return _NAMED_TZ_MINS.get(m.group(1).upper(), 0)
+    return 0
+
+
 def _date_value(raw: str, spec: dict[str, Any]) -> str | None:
+    scope = "\n".join(_section_lines(raw, spec["section"])) if spec.get("section") else raw
     if spec.get("kv"):
-        return _kv(raw, spec["kv"])
+        return _kv(scope, spec["kv"])
     if spec.get("regex"):
-        m = _re(spec["regex"], re.IGNORECASE | re.MULTILINE).search(raw)
+        m = _re(spec["regex"], re.IGNORECASE | re.MULTILINE).search(scope)
         if m and m.lastindex and m.lastindex >= 1:
             v = m.group(1).strip()
             return v if v else None
@@ -267,13 +296,13 @@ def _date_value(raw: str, spec: dict[str, Any]) -> str | None:
 
 def _parse_date(v: str, fmt: str) -> str:
     if fmt == "ymd-mon":
-        m = _re(r"^(\d{4})-([A-Za-z]{3})-(\d{2})").match(v)
+        m = _re(r"^([0-9]{4})-([A-Za-z]{3})-([0-9]{2})").match(v)
         mo = _MONTHS.index(m.group(2).lower()) + 1 if (m and m.group(2).lower() in _MONTHS) else -1
         if not m or mo < 0:
             raise WhoisError(f"invalid ymd-mon date {v}")
         return _fmt_iso(datetime(int(m.group(1)), mo, int(m.group(3)), tzinfo=timezone.utc))
     if fmt == "ymdhms-tz":
-        m = _re(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2}).*\(UTC([+-]?\d{1,2})\)").match(v)
+        m = _re(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[ T]([0-9]{2}):([0-9]{2}):([0-9]{2}).*\(UTC([+-]?[0-9]{1,2})\)").match(v)
         if not m:
             raise WhoisError(f"invalid ymdhms-tz date {v}")
         dt = datetime(
@@ -295,21 +324,30 @@ def _parse_date(v: str, fmt: str) -> str:
         except ValueError as e:
             raise WhoisError(f"invalid date {v}") from e
     if fmt == "ymdhms":
-        s = v[:19].replace("T", " ", 1) if len(v) >= 19 else v
+        m = _re(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[ T]([0-9]{2}):([0-9]{2}):([0-9]{2})(.*)$").match(v)
+        if not m:
+            raise WhoisError(f"invalid ymdhms date {v}")
+        tz_min = _trailing_tz_minutes(m.group(7))
         try:
-            dt = datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            dt = datetime(
+                int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                int(m.group(4)), int(m.group(5)), int(m.group(6)),
+                tzinfo=timezone.utc,
+            ) - timedelta(minutes=tz_min)
             return _fmt_iso(dt)
         except ValueError as e:
             raise WhoisError(f"invalid ymdhms date {v}") from e
     if fmt == "ymd-compact":
-        s = v[:8] if len(v) >= 8 else v
+        m = _re(r"^([0-9]{4})([0-9]{2})([0-9]{2})").match(v)
+        if not m:
+            raise WhoisError(f"invalid ymd-compact date {v}")
         try:
-            dt = datetime.strptime(s, "%Y%m%d").replace(tzinfo=timezone.utc)
+            dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
             return _fmt_iso(dt)
         except ValueError as e:
             raise WhoisError(f"invalid ymd-compact date {v}") from e
     if fmt == "ymd-dot":
-        m = _re(r"^(\d{4})\.\s*(\d{2})\.\s*(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2}))?").match(v)
+        m = _re(r"^([0-9]{4})\.\s*([0-9]{2})\.\s*([0-9]{2})(?:[ T]([0-9]{2}):([0-9]{2}):([0-9]{2}))?").match(v)
         if not m:
             raise WhoisError(f"invalid ymd-dot date {v}")
         dt = datetime(
@@ -319,17 +357,18 @@ def _parse_date(v: str, fmt: str) -> str:
         )
         return _fmt_iso(dt)
     if fmt == "dmy":
-        m = _re(r"^(\d{2})[./-](\d{2})[./-](\d{4})(?:[ T](\d{2}):(\d{2}):(\d{2}))?").match(v)
+        m = _re(r"^([0-9]{2})[./-]([0-9]{2})[./-]([0-9]{4})(?:[ T]([0-9]{2}):([0-9]{2}):([0-9]{2}))?(.*)$").match(v)
         if not m:
             raise WhoisError(f"invalid dmy date {v}")
+        tz_min = _trailing_tz_minutes(m.group(7)) if m.group(4) else 0
         dt = datetime(
             int(m.group(3)), int(m.group(2)), int(m.group(1)),
             int(m.group(4) or 0), int(m.group(5) or 0), int(m.group(6) or 0),
             tzinfo=timezone.utc,
-        )
+        ) - timedelta(minutes=tz_min)
         return _fmt_iso(dt)
     if fmt == "dmy-mon":
-        m = _re(r"^(\d{1,2})[-\s]([A-Za-z]{3})[-\s](\d{4})(?:[ T](\d{2}):(\d{2}):(\d{2}))?").match(v)
+        m = _re(r"^([0-9]{1,2})[-\s]([A-Za-z]{3})[-\s]([0-9]{4})(?:[ T]([0-9]{2}):([0-9]{2}):([0-9]{2}))?").match(v)
         mo = _MONTHS.index(m.group(2).lower()) + 1 if (m and m.group(2).lower() in _MONTHS) else -1
         if not m or mo < 0:
             raise WhoisError(f"invalid dmy-mon date {v}")
@@ -340,15 +379,34 @@ def _parse_date(v: str, fmt: str) -> str:
         )
         return _fmt_iso(dt)
     if fmt == "ymd-slash":
-        m = _re(r"^(\d{4})/(\d{2})/(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2}))?").match(v)
+        m = _re(r"^([0-9]{4})/([0-9]{2})/([0-9]{2})(?:[ T]([0-9]{2}):([0-9]{2}):([0-9]{2}))?(.*)$").match(v)
         if not m:
             raise WhoisError(f"invalid ymd-slash date {v}")
+        tz_min = _trailing_tz_minutes(m.group(7)) if m.group(4) else 0
         dt = datetime(
             int(m.group(1)), int(m.group(2)), int(m.group(3)),
             int(m.group(4) or 0), int(m.group(5) or 0), int(m.group(6) or 0),
             tzinfo=timezone.utc,
-        )
+        ) - timedelta(minutes=tz_min)
         return _fmt_iso(dt)
+    if fmt == "en-date":
+        m1 = _re(r"^(?:[A-Za-z]{3},?\s+)?([A-Za-z]{3,9})\s+([0-9]{1,2})(?:st|nd|rd|th)?,?\s+(?:([0-9]{2}):([0-9]{2}):([0-9]{2})\s+)?([0-9]{4})").match(v)
+        if m1 and m1.group(1).lower() in _MONTH_MAP:
+            dt = datetime(
+                int(m1.group(6)), _MONTH_MAP[m1.group(1).lower()], int(m1.group(2)),
+                int(m1.group(3) or 0), int(m1.group(4) or 0), int(m1.group(5) or 0),
+                tzinfo=timezone.utc,
+            )
+            return _fmt_iso(dt)
+        m2 = _re(r"^([0-9]{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+([0-9]{4})(?:\s+(?:at\s+)?([0-9]{2}):([0-9]{2}):([0-9]{2}))?").match(v)
+        if m2 and m2.group(2).lower() in _MONTH_MAP:
+            dt = datetime(
+                int(m2.group(3)), _MONTH_MAP[m2.group(2).lower()], int(m2.group(1)),
+                int(m2.group(4) or 0), int(m2.group(5) or 0), int(m2.group(6) or 0),
+                tzinfo=timezone.utc,
+            )
+            return _fmt_iso(dt)
+        raise WhoisError(f"invalid en-date {v}")
     raise WhoisError(f"unsupported date format {fmt}")
 
 
@@ -467,23 +525,26 @@ class RuleEngine:
             if must not in raw:
                 raise WhoisError("missing required marker")
 
-        outcome, message, fixed = self._detect(rule, raw, domain)
+        outcome, message, error_kind, fixed = self._detect(rule, raw, domain)
         if outcome in ("free", "reserved", "premium", "invalid"):
             return {"outcome": outcome}
         if outcome == "error":
-            return {"outcome": "error", "error": message or "server error"}
+            out = {"outcome": "error", "error": message or "server error"}
+            if error_kind:
+                out["errorKind"] = error_kind
+            return out
         if outcome == "registered":
             return self._build_registered(rule, raw, fixed)
         raise WhoisError(f"unhandled outcome {outcome}")
 
-    def _detect(self, rule: dict[str, Any], raw: str, domain: str) -> tuple[str, str, list[str] | None]:
+    def _detect(self, rule: dict[str, Any], raw: str, domain: str) -> tuple[str, str, str | None, list[str] | None]:
         for step in rule.get("detect") or []:
             if "default" in step:
                 if step["default"] == "throw":
                     break
-                return step["default"], step.get("message", ""), step.get("status")
+                return step["default"], step.get("message", ""), step.get("errorKind"), step.get("status")
             if _eval_pred(step["when"], raw, domain):
-                return step["outcome"], step.get("message", ""), step.get("status")
+                return step["outcome"], step.get("message", ""), step.get("errorKind"), step.get("status")
         raise WhoisError("unrecognized WHOIS format")
 
     def _call_strategy(self, raw: str, spec: dict[str, Any]) -> Any:

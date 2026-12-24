@@ -7,7 +7,7 @@
 ```bash
 pip install git+https://github.com/7c/whois2json-python
 # or pin a release tag:
-pip install git+https://github.com/7c/whois2json-python@v3.5.2
+pip install git+https://github.com/7c/whois2json-python@v3.6.0
 # or with uv:
 uv add git+https://github.com/7c/whois2json-python
 ```
@@ -20,10 +20,13 @@ uv add git+https://github.com/7c/whois2json-python
 from whois2json import LookupContext, perform_ip, perform_asn
 from whois2json.lookup import set_timeout_ms
 
-# Configure per-query network timeout (ms):
+# Configure per-query network timeout (ms) and optional native proxy (socks4/4a/5/5h/http/https):
 set_timeout_ms(10_000)
+# from whois2json import set_proxy
+# set_proxy("socks5://user:pass@127.0.0.1:1080")
 
-# Loads embedded DSL rules & TLD dataset automatically (pass data_dir="..." to override rules):
+# Or pass proxy per LookupContext instance:
+# ctx = LookupContext(proxy="http://127.0.0.1:8080")
 ctx = LookupContext()
 
 # 1. Domain lookup (RDAP-first, automatic WHOIS fallback for ccTLDs like .de):

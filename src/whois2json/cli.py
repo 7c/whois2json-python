@@ -16,6 +16,7 @@ from typing import Any
 
 from .format import format_output, pick_format
 from .lookup import LookupContext, host_from_query, perform_asn, perform_ip, query_type, set_timeout_ms
+from .proxy import get_parsed_proxy, set_proxy
 from .verify import verify
 
 
@@ -73,6 +74,7 @@ def render_usage() -> str:
         f"  {flag('--timeout <ms>')}  per-query network timeout in ms (default: 15000, range 500..120000)\n"
         f"  {flag('--cache <dir>')}   on-disk shared JSON cache dir (reusable across TS/Go/Rust/Python CLIs)\n"
         f"  {flag('--cache-ttl <sec>')} cache TTL in seconds (default: 3600)\n"
+        f"  {flag('--proxy <url>')}   route RDAP & WHOIS via socks4/socks4a/socks5/socks5h/http/https proxy\n"
         f"  {flag('--stats')}         print a 1-line colored batch summary to stderr\n"
         f"  {flag('--json')}          output JSON, pretty-printed (default)\n"
         f"  {flag('--compact|-c')}    output JSON, single line (minified)\n"
@@ -221,6 +223,7 @@ def main(argv: list[str] | None = None) -> None:
     timeout_ms = 15000
     cache_dir: str | None = None
     cache_ttl = 3600
+    proxy_url: str | None = None
     show_help = False
     fmt_flags: dict[str, bool] = {}
 
@@ -297,7 +300,7 @@ def main(argv: list[str] | None = None) -> None:
             fmt_flags["compact"] = True
         elif a == "--csv":
             fmt_flags["csv"] = True
-        elif a in ("--data", "--server", "--tld", "-j", "--concurrency", "--only", "--expiring", "--timeout", "--cache", "--cache-ttl"):
+        elif a in ("--data", "--server", "--tld", "-j", "--concurrency", "--only", "--expiring", "--timeout", "--cache", "--cache-ttl", "--proxy"):
             i += 1
             if i >= len(args):
                 print(f"missing value for {a}", file=sys.stderr)
@@ -320,6 +323,8 @@ def main(argv: list[str] | None = None) -> None:
                 cache_dir = args[i].strip() or None
             elif a == "--cache-ttl":
                 cache_ttl = parse_ttl(args[i])
+            elif a == "--proxy":
+                proxy_url = args[i]
         elif a.startswith("--data="):
             data_dir = a.split("=", 1)[1]
         elif a.startswith("--server="):
@@ -338,6 +343,8 @@ def main(argv: list[str] | None = None) -> None:
             cache_dir = a.split("=", 1)[1].strip() or None
         elif a.startswith("--cache-ttl="):
             cache_ttl = parse_ttl(a.split("=", 1)[1])
+        elif a.startswith("--proxy="):
+            proxy_url = a.split("=", 1)[1]
         elif a.startswith("-"):
             print(f"unknown flag: {a}", file=sys.stderr)
             sys.exit(2)
@@ -350,6 +357,13 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(0)
 
     only_set = {s.strip().lower() for s in only_raw.split(",") if s.strip()}
+
+    if proxy_url is not None and proxy_url.strip():
+        try:
+            set_proxy(proxy_url)
+        except Exception as e:
+            print(f"Invalid --proxy value: {e}", file=sys.stderr)
+            sys.exit(2)
 
     try:
         ctx = LookupContext(data_dir)
@@ -393,6 +407,9 @@ def main(argv: list[str] | None = None) -> None:
         was_cached = False
         if dry:
             rec: dict[str, Any] = ctx.plan(q)
+            p_cfg = get_parsed_proxy()
+            if p_cfg is not None:
+                rec["proxy"] = p_cfg.redacted_url()
         else:
             now = datetime.now(timezone.utc)
             srv_str = server or ""

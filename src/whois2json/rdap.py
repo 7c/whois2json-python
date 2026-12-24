@@ -101,6 +101,40 @@ def _strip_scheme(v: str | None) -> str | None:
     return clean if clean else None
 
 
+_BLOCKED_404_MARKERS = (
+    "blocked domain",
+    "globalblock",
+    "blocked by",
+    "reserved domain",
+    "domain is reserved",
+    "prohibited string",
+)
+
+
+def is_blocked_rdap_404(doc: dict[str, Any] | None) -> bool:
+    """Inspect an RDAP HTTP 404 JSON body for registry-blocked / reserved notices."""
+    if not isinstance(doc, dict):
+        return False
+    texts: list[str] = []
+    if isinstance(doc.get("title"), str):
+        texts.append(doc["title"])
+    desc = doc.get("description")
+    if isinstance(desc, list):
+        texts.extend(d for d in desc if isinstance(d, str))
+    notices = doc.get("notices")
+    if isinstance(notices, list):
+        for n in notices:
+            if not isinstance(n, dict):
+                continue
+            if isinstance(n.get("title"), str):
+                texts.append(n["title"])
+            nd = n.get("description")
+            if isinstance(nd, list):
+                texts.extend(d for d in nd if isinstance(d, str))
+    joined = "\n".join(texts).lower()
+    return any(m in joined for m in _BLOCKED_404_MARKERS)
+
+
 def _event_date(rdap: dict[str, Any], action: str) -> str | None:
     evs = rdap.get("events")
     if not isinstance(evs, list):
