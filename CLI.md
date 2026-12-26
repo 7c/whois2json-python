@@ -9,7 +9,7 @@
 uv tool install git+https://github.com/7c/whois2json-python
 
 # Or run ephemeral without installing:
-uvx --from git+https://github.com/7c/whois2json-python@v3.10.0 whois2json nic.de
+uvx --from git+https://github.com/7c/whois2json-python@v3.11.0 whois2json nic.de
 
 # Or install with pipx:
 pipx install git+https://github.com/7c/whois2json-python

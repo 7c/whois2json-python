@@ -9,7 +9,15 @@ from pathlib import Path
 
 from whois2json.engine import RuleEngine, WhoisError
 from whois2json.format import format_output
-from whois2json.rdap import is_blocked_rdap_404, map_asn, map_domain, map_ip
+from whois2json.rdap import (
+    error_kind_429,
+    is_blocked_rdap_404,
+    map_asn,
+    map_domain,
+    map_ip,
+    parse_retry_after_header,
+    rate_limited_result,
+)
 from whois2json.verify import (
     NOTE_CONFIRMED,
     NOTE_FREE_CONFLICT,
@@ -177,3 +185,16 @@ def test_no_rule_guesses_and_safety_guards() -> None:
         "notices": [{"title": "Blocked Domain", "description": ["This name has been blocked by a GlobalBlock service."]}],
     })
     assert not is_blocked_rdap_404({"errorCode": 404, "title": "Not Found"})
+
+    # B9: Offline HTTP 429 attribution & result builder.
+    assert error_kind_429('{"title":"Too Many Requests","description":["We are currently experiencing a high volume of requests. Please try again later."]}') == "registry"
+    assert error_kind_429('{"description":["Server is busy now, please try again later."]}') == "registry"
+    assert error_kind_429('{"title":"Rate limit exceeded"}') == "caller"
+    assert error_kind_429('{"description":["Too many requests from your IP address. Please try again later."]}') == "caller"
+    assert error_kind_429("") == "caller"
+    assert parse_retry_after_header("0") == 0
+    assert parse_retry_after_header("3600") == 3600
+    assert parse_retry_after_header("bad") is None
+    busy = rate_limited_result('{"description":["Server is busy now, please try again later."]}', 0)
+    assert busy["errorKind"] == "registry"
+    assert busy["retryAfter"] == 0

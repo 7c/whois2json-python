@@ -674,7 +674,16 @@ class RuleEngine:
             return None
         if spec.get("strategy"):
             return self._call_strategy(raw, spec)
-        values = _kv_multi(raw, spec["kvMulti"]) if spec.get("kvMulti") else []
+        if spec.get("regex"):
+            values = [
+                m.group(1).strip()
+                for m in _re(spec["regex"], re.IGNORECASE | re.MULTILINE).finditer(raw)
+                if m.lastindex and m.lastindex >= 1 and m.group(1).strip()
+            ]
+        elif spec.get("kvMulti"):
+            values = _kv_multi(raw, spec["kvMulti"])
+        else:
+            values = []
         if spec.get("split"):
             split_vals: list[str] = []
             for v in values:

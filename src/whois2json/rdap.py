@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -133,6 +134,89 @@ def is_blocked_rdap_404(doc: dict[str, Any] | None) -> bool:
                 texts.extend(d for d in nd if isinstance(d, str))
     joined = "\n".join(texts).lower()
     return any(m in joined for m in _BLOCKED_404_MARKERS)
+
+
+_CALLER_429_MARKERS = (
+    "your ip", "rate limit", "quota", "too many requests from", "client limit", "per-ip", "single ip",
+)
+_REGISTRY_429_MARKERS = (
+    "high volume of requests", "server is busy", "temporarily unavailable", "service unavailable", "overloaded", "try again later",
+)
+
+
+def parse_retry_after_header(hdr: str | None) -> int | None:
+    """Parse a numeric HTTP Retry-After header value (seconds)."""
+    if not hdr:
+        return None
+    s = hdr.strip()
+    return int(s) if s.isascii() and s.isdigit() else None
+
+
+def extract_429_detail(raw_body: str) -> str:
+    """Extract a concise human-readable message from an RDAP HTTP 429 body."""
+    trimmed = raw_body.strip()
+    if not trimmed:
+        return ""
+    try:
+        doc = json.loads(trimmed)
+        if isinstance(doc, dict):
+            parts: list[str] = []
+            t = doc.get("title")
+            if isinstance(t, str) and t.strip():
+                parts.append(t.strip())
+            desc = doc.get("description")
+            if isinstance(desc, list):
+                parts.extend(d.strip() for d in desc if isinstance(d, str) and d.strip())
+            if not parts and isinstance(doc.get("notices"), list):
+                for n in doc["notices"]:
+                    if not isinstance(n, dict):
+                        continue
+                    nt = n.get("title")
+                    if isinstance(nt, str) and nt.strip():
+                        parts.append(nt.strip())
+                    nd = n.get("description")
+                    if isinstance(nd, list):
+                        parts.extend(d.strip() for d in nd if isinstance(d, str) and d.strip())
+            if parts:
+                return " ".join(" — ".join(parts).split())[:200]
+    except Exception:
+        pass
+    low = trimmed.lower()
+    if low.startswith(("<!doctype", "<html", "<head")):
+        return ""
+    first_line = trimmed.replace("\r\n", "\n").split("\n", 1)[0]
+    return " ".join(first_line.split())[:200]
+
+
+def error_kind_429(raw_body: str) -> str:
+    """Offline HTTP 429 attribution: 'registry' for server-wide busyness, else 'caller'."""
+    detail = extract_429_detail(raw_body)
+    low = (detail or raw_body).lower()
+    if any(m in low for m in _CALLER_429_MARKERS):
+        return "caller"
+    if any(m in low for m in _REGISTRY_429_MARKERS):
+        return "registry"
+    return "caller"
+
+
+def rate_limited_result(raw_body: str = "", retry_after: int | None = None) -> dict[str, Any]:
+    """Build a structured RDAP HTTP 429 error result preserving body, Retry-After, and errorKind."""
+    detail = extract_429_detail(raw_body)
+    error_kind = error_kind_429(raw_body)
+    if detail:
+        prefix = "registry busy (HTTP 429)" if error_kind == "registry" else "rate limited (HTTP 429)"
+        msg = f"{prefix}: {detail}"
+    else:
+        msg = "rate limited (HTTP 429)"
+    out: dict[str, Any] = {
+        "outcome": "error",
+        "error": msg,
+        "errorKind": error_kind,
+        "raw": raw_body if raw_body.strip() else '{"status":429}',
+    }
+    if retry_after is not None:
+        out["retryAfter"] = retry_after
+    return out
 
 
 def _event_date(rdap: dict[str, Any], action: str) -> str | None:

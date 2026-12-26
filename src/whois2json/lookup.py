@@ -25,7 +25,16 @@ from .proxy import (
     set_proxy,
     split_host_port,
 )
-from .rdap import is_blocked_rdap_404, map_asn, map_domain, map_ip
+from .rdap import (
+    error_kind_429,
+    extract_429_detail,
+    is_blocked_rdap_404,
+    map_asn,
+    map_domain,
+    map_ip,
+    parse_retry_after_header,
+    rate_limited_result,
+)
 
 _RE_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -85,56 +94,6 @@ def set_timeout_ms(ms: int) -> None:
         _NETWORK_TIMEOUT = ms / 1000.0
 
 
-_CALLER_429_MARKERS = (
-    "your ip", "rate limit", "quota", "too many requests from", "client limit", "per-ip", "single ip",
-)
-_REGISTRY_429_MARKERS = (
-    "high volume of requests", "server is busy", "temporarily unavailable", "service unavailable", "overloaded", "try again later",
-)
-
-
-def _parse_retry_after(hdr: str | None) -> int | None:
-    if not hdr:
-        return None
-    s = hdr.strip()
-    return int(s) if s.isascii() and s.isdigit() else None
-
-
-def _extract_429_detail(raw_body: str) -> str:
-    trimmed = raw_body.strip()
-    if not trimmed:
-        return ""
-    try:
-        doc = json.loads(trimmed)
-        if isinstance(doc, dict):
-            parts: list[str] = []
-            t = doc.get("title")
-            if isinstance(t, str) and t.strip():
-                parts.append(t.strip())
-            desc = doc.get("description")
-            if isinstance(desc, list):
-                parts.extend(d.strip() for d in desc if isinstance(d, str) and d.strip())
-            if not parts and isinstance(doc.get("notices"), list):
-                for n in doc["notices"]:
-                    if not isinstance(n, dict):
-                        continue
-                    nt = n.get("title")
-                    if isinstance(nt, str) and nt.strip():
-                        parts.append(nt.strip())
-                    nd = n.get("description")
-                    if isinstance(nd, list):
-                        parts.extend(d.strip() for d in nd if isinstance(d, str) and d.strip())
-            if parts:
-                return " ".join(" — ".join(parts).split())[:200]
-    except Exception:
-        pass
-    low = trimmed.lower()
-    if low.startswith(("<!doctype", "<html", "<head")):
-        return ""
-    first_line = trimmed.replace("\r\n", "\n").split("\n", 1)[0]
-    return " ".join(first_line.split())[:200]
-
-
 def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any] | None, int, str, int | None]:
     effective_proxy = proxy if proxy is not None else get_parsed_proxy()
     last_err: Exception | None = None
@@ -146,7 +105,7 @@ def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any
                     if attempt == 0:
                         time.sleep(1.0)
                         continue
-                    return None, 429, body, _parse_retry_after(retry_hdr)
+                    return None, 429, body, parse_retry_after_header(retry_hdr)
                 if code >= 500:
                     last_err = RuntimeError(f"rdap {url}: HTTP {code}")
                     if attempt == 0:
@@ -198,7 +157,7 @@ def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any
                 if attempt == 0:
                     time.sleep(1.0)
                     continue
-                return None, 429, raw_body, _parse_retry_after(retry_hdr)
+                return None, 429, raw_body, parse_retry_after_header(retry_hdr)
             if e.code >= 500:
                 last_err = RuntimeError(f"rdap {url}: HTTP {e.code}")
                 if attempt == 0:
@@ -251,28 +210,7 @@ def _annotate(r: dict[str, Any], domain: str, tld: str, server: str, source: str
 
 
 def _rate_limited_result(raw_body: str = "", retry_after: int | None = None) -> dict[str, Any]:
-    detail = _extract_429_detail(raw_body)
-    low = (detail or raw_body).lower()
-    if any(m in low for m in _CALLER_429_MARKERS):
-        error_kind = "caller"
-    elif any(m in low for m in _REGISTRY_429_MARKERS):
-        error_kind = "registry"
-    else:
-        error_kind = "caller"
-    if detail:
-        prefix = "registry busy (HTTP 429)" if error_kind == "registry" else "rate limited (HTTP 429)"
-        msg = f"{prefix}: {detail}"
-    else:
-        msg = "rate limited (HTTP 429)"
-    out: dict[str, Any] = {
-        "outcome": "error",
-        "error": msg,
-        "errorKind": error_kind,
-        "raw": raw_body if raw_body.strip() else '{"status":429}',
-    }
-    if retry_after is not None:
-        out["retryAfter"] = retry_after
-    return out
+    return rate_limited_result(raw_body, retry_after)
 
 
 def _is_empty_rdap_stub(r: dict[str, Any]) -> bool:
