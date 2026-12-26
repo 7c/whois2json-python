@@ -215,6 +215,33 @@ def _map_registrant(rdap: dict[str, Any]) -> dict[str, Any] | None:
     return {"org": org, "country": country, "state": state}
 
 
+_RESERVED_REMARK_MARKERS = (
+    "domain reserved by",
+    "reserved by the registry",
+    "reserved name",
+    "domain is reserved",
+)
+
+
+def _remarks_indicate_reserved(rdap: dict[str, Any]) -> bool:
+    if rdap.get("events") or rdap.get("nameservers"):
+        return False
+    remarks = rdap.get("remarks")
+    if not isinstance(remarks, list):
+        return False
+    texts: list[str] = []
+    for r in remarks:
+        if not isinstance(r, dict):
+            continue
+        if isinstance(r.get("title"), str):
+            texts.append(r["title"])
+        desc = r.get("description")
+        if isinstance(desc, list):
+            texts.extend(d for d in desc if isinstance(d, str))
+    joined = "\n".join(texts).lower()
+    return any(m in joined for m in _RESERVED_REMARK_MARKERS)
+
+
 def map_domain(
     domain: str,
     tld: str,
@@ -223,7 +250,7 @@ def map_domain(
     canonical_codes: set[str],
 ) -> dict[str, Any]:
     raw_st = rdap.get("status")
-    if isinstance(raw_st, list) and any(isinstance(s, str) and s.lower() == "reserved" for s in raw_st):
+    if (isinstance(raw_st, list) and any(isinstance(s, str) and s.lower() == "reserved" for s in raw_st)) or _remarks_indicate_reserved(rdap):
         return {"outcome": "reserved"}
 
     ns_list = [

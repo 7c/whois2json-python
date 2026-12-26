@@ -540,7 +540,7 @@ class RuleEngine:
 
     def find_override(self, domain: str) -> dict[str, Any] | None:
         labels = domain.strip().rstrip(".").lower().split(".")
-        for i in range(1, len(labels)):
+        for i in range(0, len(labels)):
             suffix = ".".join(labels[i:])
             if suffix in self.overrides:
                 return self.overrides[suffix]
@@ -658,6 +658,12 @@ class RuleEngine:
                 v = _transform(l.strip(), trans)
                 if v:
                     ns.append(v)
+        elif spec.get("regex"):
+            for m in _re(spec["regex"], re.IGNORECASE | re.MULTILINE).finditer(raw):
+                if m.lastindex and m.lastindex >= 1:
+                    v = _transform(m.group(1).strip(), trans)
+                    if v:
+                        ns.append(v)
         elif spec.get("kvMulti"):
             for v in _kv_multi(raw, spec["kvMulti"]):
                 ns.append(_transform(v, trans))

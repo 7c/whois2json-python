@@ -85,18 +85,68 @@ def set_timeout_ms(ms: int) -> None:
         _NETWORK_TIMEOUT = ms / 1000.0
 
 
-def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any] | None, int]:
+_CALLER_429_MARKERS = (
+    "your ip", "rate limit", "quota", "too many requests from", "client limit", "per-ip", "single ip",
+)
+_REGISTRY_429_MARKERS = (
+    "high volume of requests", "server is busy", "temporarily unavailable", "service unavailable", "overloaded", "try again later",
+)
+
+
+def _parse_retry_after(hdr: str | None) -> int | None:
+    if not hdr:
+        return None
+    s = hdr.strip()
+    return int(s) if s.isascii() and s.isdigit() else None
+
+
+def _extract_429_detail(raw_body: str) -> str:
+    trimmed = raw_body.strip()
+    if not trimmed:
+        return ""
+    try:
+        doc = json.loads(trimmed)
+        if isinstance(doc, dict):
+            parts: list[str] = []
+            t = doc.get("title")
+            if isinstance(t, str) and t.strip():
+                parts.append(t.strip())
+            desc = doc.get("description")
+            if isinstance(desc, list):
+                parts.extend(d.strip() for d in desc if isinstance(d, str) and d.strip())
+            if not parts and isinstance(doc.get("notices"), list):
+                for n in doc["notices"]:
+                    if not isinstance(n, dict):
+                        continue
+                    nt = n.get("title")
+                    if isinstance(nt, str) and nt.strip():
+                        parts.append(nt.strip())
+                    nd = n.get("description")
+                    if isinstance(nd, list):
+                        parts.extend(d.strip() for d in nd if isinstance(d, str) and d.strip())
+            if parts:
+                return " ".join(" — ".join(parts).split())[:200]
+    except Exception:
+        pass
+    low = trimmed.lower()
+    if low.startswith(("<!doctype", "<html", "<head")):
+        return ""
+    first_line = trimmed.replace("\r\n", "\n").split("\n", 1)[0]
+    return " ".join(first_line.split())[:200]
+
+
+def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any] | None, int, str, int | None]:
     effective_proxy = proxy if proxy is not None else get_parsed_proxy()
     last_err: Exception | None = None
     for attempt in range(2):
         if effective_proxy is not None:
             try:
-                code, body = proxied_http_get(url, effective_proxy, _NETWORK_TIMEOUT)
+                code, body, retry_hdr = proxied_http_get(url, effective_proxy, _NETWORK_TIMEOUT)
                 if code == 429:
                     if attempt == 0:
                         time.sleep(1.0)
                         continue
-                    return None, 429
+                    return None, 429, body, _parse_retry_after(retry_hdr)
                 if code >= 500:
                     last_err = RuntimeError(f"rdap {url}: HTTP {code}")
                     if attempt == 0:
@@ -108,15 +158,15 @@ def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any
                         raise RuntimeError(f"rdap {url}: HTML 404 (server misconfigured)")
                     try:
                         doc = json.loads(body)
-                        return (doc if isinstance(doc, dict) else None), 404
+                        return (doc if isinstance(doc, dict) else None), 404, "", None
                     except Exception:
-                        return None, 404
+                        return None, 404, "", None
                 if code != 200:
-                    return None, code
+                    return None, code, "", None
                 obj = json.loads(body)
                 if not isinstance(obj, dict):
                     raise ValueError("rdap response is not an object")
-                return obj, 200
+                return obj, 200, "", None
             except Exception as e:
                 last_err = e
                 continue
@@ -132,21 +182,23 @@ def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any
                         raise RuntimeError(f"rdap {url}: HTML 404 (server misconfigured)")
                     try:
                         doc = json.loads(body)
-                        return (doc if isinstance(doc, dict) else None), 404
+                        return (doc if isinstance(doc, dict) else None), 404, "", None
                     except Exception:
-                        return None, 404
+                        return None, 404, "", None
                 if code != 200:
-                    return None, code
+                    return None, code, "", None
                 obj = json.loads(body)
                 if not isinstance(obj, dict):
                     raise ValueError("rdap response is not an object")
-                return obj, 200
+                return obj, 200, "", None
         except urllib.error.HTTPError as e:
             if e.code == 429:
+                retry_hdr = e.headers.get("Retry-After") if e.headers else None
+                raw_body = e.read().decode("utf-8", errors="replace")
                 if attempt == 0:
                     time.sleep(1.0)
                     continue
-                return None, 429
+                return None, 429, raw_body, _parse_retry_after(retry_hdr)
             if e.code >= 500:
                 last_err = RuntimeError(f"rdap {url}: HTTP {e.code}")
                 if attempt == 0:
@@ -159,10 +211,10 @@ def _rdap_get(url: str, proxy: ProxyConfig | None = None) -> tuple[dict[str, Any
                     raise RuntimeError(f"rdap {url}: HTML 404 (server misconfigured)")
                 try:
                     doc = json.loads(raw_body)
-                    return (doc if isinstance(doc, dict) else None), 404
+                    return (doc if isinstance(doc, dict) else None), 404, "", None
                 except Exception:
-                    return None, 404
-            return None, e.code
+                    return None, 404, "", None
+            return None, e.code, "", None
         except Exception as e:
             last_err = e
             continue
@@ -198,13 +250,35 @@ def _annotate(r: dict[str, Any], domain: str, tld: str, server: str, source: str
     return r
 
 
-def _rate_limited_result() -> dict[str, Any]:
-    return {
+def _rate_limited_result(raw_body: str = "", retry_after: int | None = None) -> dict[str, Any]:
+    detail = _extract_429_detail(raw_body)
+    low = (detail or raw_body).lower()
+    if any(m in low for m in _CALLER_429_MARKERS):
+        error_kind = "caller"
+    elif any(m in low for m in _REGISTRY_429_MARKERS):
+        error_kind = "registry"
+    else:
+        error_kind = "caller"
+    if detail:
+        prefix = "registry busy (HTTP 429)" if error_kind == "registry" else "rate limited (HTTP 429)"
+        msg = f"{prefix}: {detail}"
+    else:
+        msg = "rate limited (HTTP 429)"
+    out: dict[str, Any] = {
         "outcome": "error",
-        "error": "rate limited (HTTP 429)",
-        "errorKind": "caller",
-        "raw": '{"status":429}',
+        "error": msg,
+        "errorKind": error_kind,
+        "raw": raw_body if raw_body.strip() else '{"status":429}',
     }
+    if retry_after is not None:
+        out["retryAfter"] = retry_after
+    return out
+
+
+def _is_empty_rdap_stub(r: dict[str, Any]) -> bool:
+    if r.get("outcome") != "registered":
+        return False
+    return all(r.get(k) is None for k in ("status", "nameservers", "created", "updated", "expiration", "registrar"))
 
 
 def _free_result() -> dict[str, Any]:
@@ -218,7 +292,7 @@ def _not_found_result(obj: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def perform_ip(ip: str, proxy: str | ProxyConfig | None = None) -> dict[str, Any]:
-    obj, code = _rdap_get(f"https://rdap.org/ip/{ip}", resolve_proxy(proxy))
+    obj, code, _, _ = _rdap_get(f"https://rdap.org/ip/{ip}", resolve_proxy(proxy))
     if code != 200 or obj is None:
         raise RuntimeError(f"rdap ip lookup failed ({code}) for {ip}")
     r = map_ip(ip, obj)
@@ -228,7 +302,7 @@ def perform_ip(ip: str, proxy: str | ProxyConfig | None = None) -> dict[str, Any
 
 def perform_asn(asn: str, proxy: str | ProxyConfig | None = None) -> dict[str, Any]:
     num = asn.strip().upper().removeprefix("AS")
-    obj, code = _rdap_get(f"https://rdap.org/autnum/{num}", resolve_proxy(proxy))
+    obj, code, _, _ = _rdap_get(f"https://rdap.org/autnum/{num}", resolve_proxy(proxy))
     if code != 200 or obj is None:
         raise RuntimeError(f"rdap asn lookup failed ({code}) for {asn}")
     r = map_asn(asn, obj)
@@ -302,6 +376,9 @@ class LookupContext:
         p: dict[str, Any] = {"query": query, "kind": "domain", "host": host, "domain": dom, "tld": tld}
         ov = self.engine.find_override(dom)
         if ov:
+            if ov.get("unsupported"):
+                p["source"] = "none"
+                return p
             if ov.get("rdapServer"):
                 p["source"] = "rdap"
                 p["server"] = ov["rdapServer"]
@@ -344,11 +421,15 @@ class LookupContext:
 
         ov = self.engine.find_override(domain)
         if ov:
-            ov_rate_limited_base: str | None = None
+            if ov.get("unsupported"):
+                msg = ov.get("note") or "unsupported TLD or sub-registry"
+                ek = ov.get("errorKind") or "domain"
+                return _annotate({"outcome": "error", "error": msg, "errorKind": ek, "raw": ""}, domain, tld, "", "none")
+            ov_rate_limited: tuple[str, str, int | None] | None = None
             if ov.get("rdapServer"):
                 base = ov["rdapServer"]
                 try:
-                    obj, code = _rdap_get(f"{base.rstrip('/')}/domain/{domain}", self.proxy)
+                    obj, code, raw_body, retry_after = _rdap_get(f"{base.rstrip('/')}/domain/{domain}", self.proxy)
                     if code == 200 and obj is not None:
                         r = map_domain(domain, tld, base, obj, self.engine.status_codes)
                         r["raw"] = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
@@ -356,7 +437,7 @@ class LookupContext:
                     if code == 404:
                         return _annotate(_not_found_result(obj), domain, tld, base, "rdap")
                     if code == 429:
-                        ov_rate_limited_base = base
+                        ov_rate_limited = (base, raw_body, retry_after)
                 except Exception:
                     pass
             rk = ov.get("rule") or tld
@@ -368,30 +449,37 @@ class LookupContext:
                     r["raw"] = raw
                     return _annotate(r, domain, tld, ws, "whois")
                 except Exception:
-                    if ov_rate_limited_base:
-                        return _annotate(_rate_limited_result(), domain, tld, ov_rate_limited_base, "rdap")
+                    if ov_rate_limited:
+                        b, rb, ra = ov_rate_limited
+                        return _annotate(_rate_limited_result(rb, ra), domain, tld, b, "rdap")
                     raise
-            if ov_rate_limited_base:
-                return _annotate(_rate_limited_result(), domain, tld, ov_rate_limited_base, "rdap")
+            if ov_rate_limited:
+                b, rb, ra = ov_rate_limited
+                return _annotate(_rate_limited_result(rb, ra), domain, tld, b, "rdap")
 
-        rdap_rate_limited_base: str | None = None
+        rdap_rate_limited: tuple[str, str, int | None] | None = None
+        rdap_stub_result: dict[str, Any] | None = None
         rdap_srvs = td.get("rdapServers") or []
+        whois_srvs = td.get("whoisServer") or []
         if rdap_srvs:
             base = rdap_srvs[0]
             try:
-                obj, code = _rdap_get(f"{base.rstrip('/')}/domain/{domain}", self.proxy)
+                obj, code, raw_body, retry_after = _rdap_get(f"{base.rstrip('/')}/domain/{domain}", self.proxy)
                 if code == 200 and obj is not None:
                     r = map_domain(domain, tld, base, obj, self.engine.status_codes)
                     r["raw"] = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-                    return _annotate(r, domain, tld, base, "rdap")
-                if code == 404:
+                    annotated = _annotate(r, domain, tld, base, "rdap")
+                    if _is_empty_rdap_stub(annotated) and whois_srvs and self.engine.has_rule(tld):
+                        rdap_stub_result = annotated
+                    else:
+                        return annotated
+                elif code == 404:
                     return _annotate(_not_found_result(obj), domain, tld, base, "rdap")
-                if code == 429:
-                    rdap_rate_limited_base = base
+                elif code == 429:
+                    rdap_rate_limited = (base, raw_body, retry_after)
             except Exception:
                 pass  # transient → fall through to WHOIS
 
-        whois_srvs = td.get("whoisServer") or []
         if whois_srvs and self.engine.has_rule(tld):
             ws = whois_srvs[0]
             try:
@@ -400,21 +488,27 @@ class LookupContext:
                 r["raw"] = raw
                 return _annotate(r, domain, tld, ws, "whois")
             except Exception:
-                if rdap_rate_limited_base:
-                    return _annotate(_rate_limited_result(), domain, tld, rdap_rate_limited_base, "rdap")
+                if rdap_stub_result is not None:
+                    return rdap_stub_result
+                if rdap_rate_limited:
+                    b, rb, ra = rdap_rate_limited
+                    return _annotate(_rate_limited_result(rb, ra), domain, tld, b, "rdap")
                 raise
-        if rdap_rate_limited_base:
-            return _annotate(_rate_limited_result(), domain, tld, rdap_rate_limited_base, "rdap")
+        if rdap_stub_result is not None:
+            return rdap_stub_result
+        if rdap_rate_limited:
+            b, rb, ra = rdap_rate_limited
+            return _annotate(_rate_limited_result(rb, ra), domain, tld, b, "rdap")
         raise RuntimeError(f"no RDAP/WHOIS support for: {domain}")
 
     def perform_server(self, domain: str, server: str) -> dict[str, Any]:
         tld = _extract_tld(domain)
         if server.startswith(("http://", "https://")):
-            obj, code = _rdap_get(f"{server.rstrip('/')}/domain/{domain}", self.proxy)
+            obj, code, raw_body, retry_after = _rdap_get(f"{server.rstrip('/')}/domain/{domain}", self.proxy)
             if code == 404:
                 return _annotate(_not_found_result(obj), domain, tld, server, "rdap")
             if code == 429:
-                return _annotate(_rate_limited_result(), domain, tld, server, "rdap")
+                return _annotate(_rate_limited_result(raw_body, retry_after), domain, tld, server, "rdap")
             if code != 200 or obj is None:
                 raise RuntimeError(f"rdap lookup failed ({code}) for {domain}")
             r = map_domain(domain, tld, server, obj, self.engine.status_codes)

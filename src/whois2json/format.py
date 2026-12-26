@@ -15,7 +15,7 @@ KEY_ORDER = [
     "ageDays", "expiresInDays", "expiringSoon",
     "registrar", "registrant", "org", "state", "dnssec", "redacted",
     "contacts", "events", "cidr", "startAddress", "endAddress", "ipVersion",
-    "type", "country", "startAutnum", "endAutnum", "source", "verify", "error",
+    "type", "country", "startAutnum", "endAutnum", "source", "verify", "error", "errorKind", "retryAfter",
 ]
 _KEY_RANK = {k: i for i, k in enumerate(KEY_ORDER)}
 

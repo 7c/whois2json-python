@@ -27,6 +27,7 @@ class Domain(TypedDict, total=False):
     source: str
     error: str
     errorKind: str
+    retryAfter: int
     handle: str | None
     dnssec: bool | None
     redacted: bool | None

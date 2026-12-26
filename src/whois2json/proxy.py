@@ -333,7 +333,7 @@ def proxied_http_get(
     p: ProxyConfig,
     timeout: float = 15.0,
     max_redirects: int = 5,
-) -> tuple[int, str]:
+) -> tuple[int, str, str | None]:
     """Perform an HTTP/HTTPS GET routed through `p`, following up to max_redirects 3xx hops."""
     current = target_url
     for _ in range(max_redirects + 1):
@@ -376,6 +376,7 @@ def proxied_http_get(
             resp = conn.getresponse()
             code = resp.status
             loc = resp.getheader("Location")
+            retry_after = resp.getheader("Retry-After")
             body = resp.read().decode("utf-8", errors="replace")
         finally:
             conn.close()
@@ -383,6 +384,6 @@ def proxied_http_get(
         if 300 <= code < 400 and loc:
             current = urllib.parse.urljoin(current, loc)
             continue
-        return code, body
+        return code, body, retry_after
 
     raise RuntimeError(f"too many redirects fetching {target_url}")
